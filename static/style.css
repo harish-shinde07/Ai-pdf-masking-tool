@@ -1,0 +1,85 @@
+/* body {
+    font-family: Arial;
+    background: #f4f6f9;
+    text-align: center;
+}
+
+.container {
+    background: white;
+    padding: 30px;
+    margin: 50px auto;
+    width: 400px;
+    border-radius: 10px;
+} */
+
+body {
+    font-family: Arial;
+    background: #f4f6f9;
+    text-align: center;
+}
+
+.container {
+    background: white;
+    padding: 30px;
+    margin: 50px auto;
+    width: 650px;
+    border-radius: 10px;
+}
+
+.hint {
+    font-size: 14px;
+    color: #555;
+    margin: 4px 0 10px;
+}
+
+.mask-selected-btn {
+    background: #e74c3c;
+    color: white;
+    border: none;
+    padding: 10px 24px;
+    font-size: 15px;
+    border-radius: 6px;
+    cursor: pointer;
+}
+
+.mask-selected-btn:hover {
+    background: #c0392b;
+}
+
+/* PDF text layer - MUST match pdf.js official styles exactly */
+.textLayer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    overflow: hidden;
+    opacity: 1;
+    line-height: 1;
+    z-index: 2;
+    pointer-events: auto;
+    user-select: text;
+    -webkit-user-select: text;
+    -moz-user-select: text;
+}
+
+.textLayer > span {
+    color: transparent;
+    position: absolute;
+    white-space: pre;
+    cursor: text;
+    pointer-events: auto;
+    user-select: text;
+    -webkit-user-select: text;
+    -moz-user-select: text;
+    transform-origin: 0% 0%;
+}
+
+/* This is the key - make selection visible with background */
+.textLayer > span::selection {
+    background-color: rgba(0, 0, 255, 0.3) !important;
+    color: transparent !important;
+}
+
+.textLayer > span::-moz-selection {
+    background-color: rgba(0, 0, 255, 0.3) !important;
+    color: transparent !important;
+}

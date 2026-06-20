@@ -1,0 +1,82 @@
+<!-- <!DOCTYPE html>
+<html>
+<head>
+    <title>AI PDF Masking Tool</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<div class="container">
+    <h2>🔒 AI PDF Masking Tool</h2>
+
+    <input type="file" id="pdfFile"><br><br>
+
+    <h3>Select Fields:</h3>
+    <label><input type="checkbox" value="Name"> Name</label><br>
+    <label><input type="checkbox" value="Phone"> Phone</label><br>
+    <label><input type="checkbox" value="Email"> Email</label><br><br>
+
+    <button onclick="uploadPDF()">Mask PDF</button>
+
+    <p id="status"></p>
+</div>
+
+<script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+</html> -->
+
+<!DOCTYPE html>
+<html>
+<head>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+    <title>AI PDF Masking Tool</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<div class="container">
+    <h2>🔒 AI PDF Masking Tool</h2>
+
+    <input type="file" id="pdfFile"><br><br>
+
+    <h3>Select Fields:</h3>
+    <label><input type="checkbox" value="Name" checked> Name</label><br>
+    <label><input type="checkbox" value="Phone" checked> Phone</label><br>
+    <label><input type="checkbox" value="Email" checked> Email</label><br><br>
+    <label><input type="checkbox" value="SSN" checked> SSN (US)</label><br>
+    <label><input type="checkbox" value="Bank"checked> Bank Account</label><br>
+    <label><input type="checkbox" value="Card" checked> Card</label><br>
+
+    <!-- <button onclick="uploadPDF()">Mask PDF</button> -->
+    <button type="button" onclick="uploadPDF()">Mask PDF</button>
+
+    <p id="status"></p>
+
+    <!-- 🔥 NEW: Preview Section -->
+    <!-- 🔥 NEW: Preview Section -->
+<div id="previewSection" style="display:none; margin-top:20px;">
+    <h3>📄 Preview</h3>
+
+    <iframe id="pdfPreview" width="100%" height="500px"></iframe>
+     <!-- <canvas id="pdfCanvas" style="border:1px solid #ccc;"></canvas> -->
+
+    <br><br>
+
+    <a id="downloadBtn" href="#" download="masked.pdf">
+        <button>⬇ Download PDF</button>
+    </a>
+
+    <!-- 🔥 ADD HERE (INSIDE previewSection) -->
+    <div style="margin-top:20px;">
+        <h3>➕ Add More Text to Mask</h3>
+
+        <input type="text" id="extraText" placeholder="Enter text to mask">
+
+        <button onclick="maskExtra()">Mask This Also</button>
+    </div>
+</div>
+
+<script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+</html>
