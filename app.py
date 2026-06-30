@@ -1,6 +1,7 @@
 from flask import Flask, render_template, request, send_file
 import os
-from masker import mask_partial, mask_pdf
+import shutil
+from masker import mask_partial, mask_pdf, find_mask_items, apply_mask_items
 from werkzeug.utils import secure_filename
 import uuid
 import fitz
@@ -8,6 +9,13 @@ import fitz
 import re
 
 CURRENT_FILE = None
+CURRENT_MASK_ID = None
+
+# Per-upload record of every individual item the AI masked, keyed by mask_id.
+# Each entry: {"original_file": path, "entries": [ {page_num, rect, original, masked}, ... ]}
+# This is what makes it possible to undo ONE masked word instead of the
+# whole batch.
+AI_MASK_SESSIONS = {}
 
 app = Flask(__name__)
 
@@ -96,6 +104,14 @@ def redact_selected_text(doc, selected_text):
     return hit_count
 
 
+def output_file_is_allowed(file_path):
+    if not file_path:
+        return False
+    output_root = os.path.abspath(OUTPUT_FOLDER)
+    target_path = os.path.abspath(file_path)
+    return target_path.startswith(output_root + os.sep) and os.path.exists(target_path)
+
+
 # ── Routes ───────────────────────────────────────────────────────────────────
 
 @app.route("/")
@@ -105,7 +121,7 @@ def home():
 
 @app.route("/mask", methods=["POST"])
 def mask():
-    global CURRENT_FILE
+    global CURRENT_FILE, CURRENT_MASK_ID
 
     try:
         if "pdf" not in request.files:
@@ -118,16 +134,30 @@ def mask():
         filename  = secure_filename(file.filename)
         unique_id = str(uuid.uuid4())
 
-        input_path  = os.path.join(UPLOAD_FOLDER, unique_id + "_" + filename)
-        output_path = os.path.join(OUTPUT_FOLDER, "masked_" + unique_id + "_" + filename)
+        input_path    = os.path.join(UPLOAD_FOLDER, unique_id + "_" + filename)
+        original_path = os.path.join(OUTPUT_FOLDER, "original_" + unique_id + "_" + filename)
+        output_path   = os.path.join(OUTPUT_FOLDER, "masked_" + unique_id + "_" + filename)
 
         file.save(input_path)
+        shutil.copyfile(input_path, original_path)
 
         fields = request.form.getlist("fields")
-        mask_pdf(input_path, output_path, fields)
+
+        # NEW: detect items first, then apply — this gives us the exact
+        # location of every individual masked field, which is what lets
+        # us undo just one word later instead of the whole batch.
+        items_by_page = find_mask_items(input_path, fields)
+        applied_entries = apply_mask_items(input_path, output_path, items_by_page)
+
+        AI_MASK_SESSIONS[unique_id] = {
+            "original_file": original_path,
+            "entries": applied_entries,
+        }
 
         CURRENT_FILE = output_path
-        return {"output_file": output_path}
+        CURRENT_MASK_ID = unique_id
+
+        return {"output_file": output_path, "original_file": original_path, "mask_id": unique_id}
 
     except Exception as e:
         print("ERROR:", e)
@@ -196,6 +226,79 @@ def mask_extra():
 
     CURRENT_FILE = new_file
     return {"output_file": CURRENT_FILE, "masked_count": hit_count}
+
+
+@app.route("/unmask_word", methods=["POST"])
+def unmask_word():
+    """
+    Restores exactly ONE AI-masked field — the one whose masked label
+    matches the text the user clicked/selected — by drawing the original
+    text back over its exact recorded rect on the CURRENT file. Every
+    other masked field (AI or manual) is left untouched.
+    """
+    global CURRENT_FILE
+
+    mask_id = request.form.get("mask_id") or CURRENT_MASK_ID
+    clicked_text = normalize_selected_text(request.form.get("text"))
+
+    if not clicked_text:
+        return {"error": "No text provided"}, 400
+    if not mask_id or mask_id not in AI_MASK_SESSIONS:
+        # Not an AI-masked session (or none active) — let the frontend
+        # fall back to its manual-mask undo history instead.
+        return {"output_file": None, "restored": False}
+
+    if not CURRENT_FILE or not os.path.exists(CURRENT_FILE):
+        return {"error": "No file loaded"}, 400
+
+    session = AI_MASK_SESSIONS[mask_id]
+    entries = session["entries"]
+
+    match_index = None
+    for i, entry in enumerate(entries):
+        if normalize_selected_text(entry["masked"]) == clicked_text:
+            match_index = i
+            break
+
+    if match_index is None:
+        # Selected text wasn't one of the AI's masked labels — likely a
+        # manually-masked field instead. Tell the frontend to fall back.
+        return {"output_file": None, "restored": False}
+
+    entry = entries.pop(match_index)  # remove so it won't be re-masked later
+
+    doc = fitz.open(CURRENT_FILE)
+    page = doc[entry["page_num"]]
+    rect = fitz.Rect(entry["rect"])
+
+    # clear the masked label, then write the original text back in its place
+    page.draw_rect(rect, color=(1, 1, 1), fill=(1, 1, 1))
+    page.insert_text(
+        (rect.x0, rect.y0 + rect.height * 0.75),
+        entry["original"],
+        fontsize=max(6, rect.height * 0.7),
+        fontname="helv",
+        color=(0, 0, 0),
+    )
+
+    new_file = CURRENT_FILE.replace(".pdf", "_unmaskword.pdf")
+    doc.save(new_file, garbage=4, deflate=True)
+    doc.close()
+
+    CURRENT_FILE = new_file
+    return {"output_file": new_file, "restored": True, "restored_text": entry["original"]}
+
+
+@app.route("/restore_preview", methods=["POST"])
+def restore_preview():
+    global CURRENT_FILE
+
+    file_path = request.form.get("file")
+    if not output_file_is_allowed(file_path):
+        return {"error": "Invalid file"}, 400
+
+    CURRENT_FILE = os.path.abspath(file_path)
+    return {"output_file": CURRENT_FILE}
 
 
 @app.route("/preview")
