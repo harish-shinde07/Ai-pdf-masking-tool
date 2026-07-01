@@ -1,6 +1,7 @@
 from flask import Flask, render_template, request, send_file
 import os
 import shutil
+from datetime import datetime
 from masker import mask_partial, mask_pdf, find_mask_items, apply_mask_items
 from werkzeug.utils import secure_filename
 import uuid
@@ -13,8 +14,6 @@ CURRENT_MASK_ID = None
 
 # Per-upload record of every individual item the AI masked, keyed by mask_id.
 # Each entry: {"original_file": path, "entries": [ {page_num, rect, original, masked}, ... ]}
-# This is what makes it possible to undo ONE masked word instead of the
-# whole batch.
 AI_MASK_SESSIONS = {}
 
 app = Flask(__name__)
@@ -112,6 +111,17 @@ def output_file_is_allowed(file_path):
     return target_path.startswith(output_root + os.sep) and os.path.exists(target_path)
 
 
+def generate_private_download_name():
+    """
+    Builds a download filename that reveals nothing about the original
+    uploaded file: masked_<timestamp>_<random>.pdf
+    e.g. masked_20260701_1030_84729.pdf
+    """
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+    random_suffix = uuid.uuid4().hex[:6]
+    return f"masked_{timestamp}_{random_suffix}.pdf"
+
+
 # ── Routes ───────────────────────────────────────────────────────────────────
 
 @app.route("/")
@@ -131,21 +141,24 @@ def mask():
         if file.filename == "":
             return {"error": "No selected file"}, 400
 
-        filename  = secure_filename(file.filename)
+        # Only used to validate the extension — the original filename is
+        # NEVER written into any stored path or returned to the client,
+        # so it can't leak via URLs, JSON responses, or the download.
+        safe_original_name = secure_filename(file.filename)
+        if not safe_original_name.lower().endswith(".pdf"):
+            return {"error": "Only PDF files are supported"}, 400
+
         unique_id = str(uuid.uuid4())
 
-        input_path    = os.path.join(UPLOAD_FOLDER, unique_id + "_" + filename)
-        original_path = os.path.join(OUTPUT_FOLDER, "original_" + unique_id + "_" + filename)
-        output_path   = os.path.join(OUTPUT_FOLDER, "masked_" + unique_id + "_" + filename)
+        input_path    = os.path.join(UPLOAD_FOLDER, unique_id + ".pdf")
+        original_path = os.path.join(OUTPUT_FOLDER, unique_id + "_original.pdf")
+        output_path   = os.path.join(OUTPUT_FOLDER, unique_id + "_masked.pdf")
 
         file.save(input_path)
         shutil.copyfile(input_path, original_path)
 
         fields = request.form.getlist("fields")
 
-        # NEW: detect items first, then apply — this gives us the exact
-        # location of every individual masked field, which is what lets
-        # us undo just one word later instead of the whole batch.
         items_by_page = find_mask_items(input_path, fields)
         applied_entries = apply_mask_items(input_path, output_path, items_by_page)
 
@@ -232,9 +245,8 @@ def mask_extra():
 def unmask_word():
     """
     Restores exactly ONE AI-masked field — the one whose masked label
-    matches the text the user clicked/selected — by drawing the original
-    text back over its exact recorded rect on the CURRENT file. Every
-    other masked field (AI or manual) is left untouched.
+    matches the text the user clicked/selected — without touching any
+    other masked field.
     """
     global CURRENT_FILE
 
@@ -244,8 +256,6 @@ def unmask_word():
     if not clicked_text:
         return {"error": "No text provided"}, 400
     if not mask_id or mask_id not in AI_MASK_SESSIONS:
-        # Not an AI-masked session (or none active) — let the frontend
-        # fall back to its manual-mask undo history instead.
         return {"output_file": None, "restored": False}
 
     if not CURRENT_FILE or not os.path.exists(CURRENT_FILE):
@@ -261,17 +271,14 @@ def unmask_word():
             break
 
     if match_index is None:
-        # Selected text wasn't one of the AI's masked labels — likely a
-        # manually-masked field instead. Tell the frontend to fall back.
         return {"output_file": None, "restored": False}
 
-    entry = entries.pop(match_index)  # remove so it won't be re-masked later
+    entry = entries.pop(match_index)
 
     doc = fitz.open(CURRENT_FILE)
     page = doc[entry["page_num"]]
     rect = fitz.Rect(entry["rect"])
 
-    # clear the masked label, then write the original text back in its place
     page.draw_rect(rect, color=(1, 1, 1), fill=(1, 1, 1))
     page.insert_text(
         (rect.x0, rect.y0 + rect.height * 0.75),
@@ -303,10 +310,36 @@ def restore_preview():
 
 @app.route("/preview")
 def preview():
+    """
+    Used ONLY for rendering the PDF inline in the browser preview (pdf.js
+    fetches this URL). Served without forcing a filename, since this is
+    not a user-facing download.
+    """
     file_path = request.args.get("file")
     if not file_path or not os.path.exists(file_path):
         return "File not found", 404
     return send_file(file_path)
+
+
+@app.route("/download")
+def download():
+    """
+    User-facing download endpoint. Always serves the file with a
+    randomized, timestamp-based filename via Content-Disposition, so the
+    original uploaded filename is never exposed — regardless of what the
+    internal storage path or the browser's own filename guess might be.
+    """
+    file_path = request.args.get("file")
+    if not output_file_is_allowed(file_path):
+        return "File not found", 404
+
+    download_name = generate_private_download_name()
+    return send_file(
+        file_path,
+        as_attachment=True,
+        download_name=download_name,
+        mimetype="application/pdf",
+    )
 
 
 if __name__ == "__main__":

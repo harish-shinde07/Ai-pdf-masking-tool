@@ -27,6 +27,10 @@ function previewUrlFor(filePath) {
     return "/preview?file=" + encodeURIComponent(filePath);
 }
 
+function downloadUrlFor(filePath) {
+    return "/download?file=" + encodeURIComponent(filePath);
+}
+
 function setStatus(message) {
     const status = document.getElementById("status");
     if (status) status.innerText = message;
@@ -252,7 +256,9 @@ function renderAllPages(pdf) {
 
 function applyPreviewFile(outputFile, message) {
     currentOutputFile = outputFile;
-    document.getElementById("downloadBtn").href = previewUrlFor(outputFile);
+    // Download button uses /download so the file is served with a private,
+    // randomized filename — never the original uploaded filename.
+    document.getElementById("downloadBtn").href = downloadUrlFor(outputFile);
     setViewerReady(true, "Preview ready");
     return loadPDF(previewUrlFor(outputFile)).then(function () {
         if (message) setStatus(message);
