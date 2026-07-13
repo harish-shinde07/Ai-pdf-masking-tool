@@ -9,7 +9,7 @@ let lastSelectionRect = null;
 let maskHistory = [];
 let currentMaskId = null;
 
-// --- NEW: manual span-based selection state (replaces native window.getSelection) ---
+// --- manual span-based selection state (replaces native window.getSelection) ---
 let activeSpans = [];
 let isDragging = false;
 let dragAnchorSpan = null;
@@ -20,6 +20,7 @@ const emptyViewer = document.getElementById("emptyViewer");
 const selectionToolbar = document.getElementById("selectionToolbar");
 const toolbarMaskBtn = document.getElementById("toolbarMaskBtn");
 const toolbarUnmaskBtn = document.getElementById("toolbarUnmaskBtn");
+const toolbarReplaceBtn = document.getElementById("toolbarReplaceBtn");
 const viewerState = document.getElementById("viewerState");
 const viewerDot = document.getElementById("viewerDot");
 
@@ -68,7 +69,90 @@ function showSelectionToolbar(rect) {
 }
 
 /* ============================================================
-   NEW SELECTION ENGINE
+   REPLACE POPUP — lets the user swap the selected text for
+   custom text instead of just masking it.
+   ============================================================ */
+
+let replacePopup = null;
+
+function createReplacePopup() {
+    if (replacePopup) return replacePopup;
+
+    const popup = document.createElement("div");
+    popup.id = "replaceTextPopup";
+    popup.style.cssText =
+        "position:fixed;left:0;top:0;display:none;z-index:25;gap:8px;align-items:center;" +
+        "background:#111827;border:1px solid rgba(255,255,255,0.12);" +
+        "border-radius:8px;box-shadow:0 16px 32px rgba(15,23,42,0.24);padding:10px;";
+
+    popup.innerHTML =
+        '<input type="text" id="replaceTextInput" placeholder="Replacement text" ' +
+        'style="min-width:180px;height:34px;padding:0 10px;border-radius:6px;border:1px solid #374151;' +
+        'background:#1f2937;color:#fff;font-size:13px;outline:none;font-family:inherit;">' +
+        '<button type="button" id="replaceApplyBtn" style="height:34px;padding:0 12px;border:0;' +
+        'border-radius:6px;background:#2563eb;color:#fff;font-size:13px;font-weight:700;cursor:pointer;">Apply</button>' +
+        '<button type="button" id="replaceCancelBtn" style="height:34px;padding:0 12px;border:0;' +
+        'border-radius:6px;background:transparent;color:#9ca3af;font-size:13px;font-weight:700;cursor:pointer;">Cancel</button>';
+
+    document.body.appendChild(popup);
+    replacePopup = popup;
+
+    popup.querySelector("#replaceApplyBtn").addEventListener("click", function () {
+        const input = document.getElementById("replaceTextInput");
+        const value = input.value.trim();
+        hideReplacePopup();
+        if (value) replaceText(lastSelectionText, value);
+    });
+
+    popup.querySelector("#replaceCancelBtn").addEventListener("click", function () {
+        hideReplacePopup();
+    });
+
+    popup.querySelector("#replaceTextInput").addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            popup.querySelector("#replaceApplyBtn").click();
+        } else if (event.key === "Escape") {
+            hideReplacePopup();
+        }
+    });
+
+    // Don't let the global mousedown listener clear the selection while
+    // the user is interacting with this popup.
+    popup.addEventListener("mousedown", function (event) {
+        event.stopPropagation();
+    });
+
+    return popup;
+}
+
+function showReplacePopup(rect) {
+    if (!rect) return;
+    const popup = createReplacePopup();
+    popup.style.display = "flex";
+
+    const popupRect = popup.getBoundingClientRect();
+    const gap = 10;
+    let left = rect.left;
+    let top = rect.bottom + gap;
+
+    left = Math.max(12, Math.min(left, window.innerWidth - popupRect.width - 12));
+    if (top + popupRect.height > window.innerHeight - 12) top = rect.top - popupRect.height - gap;
+
+    popup.style.left = left + "px";
+    popup.style.top = top + "px";
+
+    const input = document.getElementById("replaceTextInput");
+    input.value = "";
+    input.focus();
+}
+
+function hideReplacePopup() {
+    if (replacePopup) replacePopup.style.display = "none";
+}
+
+/* ============================================================
+   SELECTION ENGINE
    Instead of trusting window.getSelection() (which follows DOM
    order and breaks badly on tables / multi-column PDF text),
    we track selection ourselves using each span's actual on-screen
@@ -153,7 +237,10 @@ function updateToolbarFromSpanSelection() {
     showSelectionToolbar(rect);
 }
 
-/* ============================================================ */
+/* ============================================================
+   PDF LOADING / RENDERING (full render — only used on first
+   upload and on the "undo last" fallback path)
+   ============================================================ */
 
 function loadPDF(url) {
     hideSelectionToolbar();
@@ -256,8 +343,6 @@ function renderAllPages(pdf) {
 
 function applyPreviewFile(outputFile, message) {
     currentOutputFile = outputFile;
-    // Download button uses /download so the file is served with a private,
-    // randomized filename — never the original uploaded filename.
     document.getElementById("downloadBtn").href = downloadUrlFor(outputFile);
     setViewerReady(true, "Preview ready");
     return loadPDF(previewUrlFor(outputFile)).then(function () {
@@ -265,14 +350,62 @@ function applyPreviewFile(outputFile, message) {
     });
 }
 
-function maskText(text, options) {
+/* ============================================================
+   INSTANT PATCH RENDERING
+   The backend returns small base64 PNG crops for exactly the
+   rect(s) that changed. We paint them straight onto the existing
+   <canvas> for that page — no reload, no re-render, no lost
+   scroll position.
+   ============================================================ */
+
+function pageWrapperAt(pageNum) {
+    return canvasContainer.children[pageNum];
+}
+
+function drawPatchOnCanvas(patch) {
+    return new Promise(function (resolve) {
+        const wrapper = pageWrapperAt(patch.page_num);
+        const canvas = wrapper && wrapper.querySelector("canvas");
+        if (!canvas) { resolve(); return; }
+        const ctx = canvas.getContext("2d");
+
+        const x = patch.rect[0] * currentScale;
+        const y = patch.rect[1] * currentScale;
+        const w = (patch.rect[2] - patch.rect[0]) * currentScale;
+        const h = (patch.rect[3] - patch.rect[1]) * currentScale;
+
+        const img = new Image();
+        img.onload = function () {
+            ctx.drawImage(img, x, y, w, h);
+            resolve();
+        };
+        img.onerror = function () { resolve(); };
+        img.src = patch.image;
+    });
+}
+
+function applyPatches(patches) {
+    if (!patches || !patches.length) return Promise.resolve();
+    return Promise.all(patches.map(drawPatchOnCanvas));
+}
+
+function setOutputFile(outputFile) {
+    currentOutputFile = outputFile;
+    document.getElementById("downloadBtn").href = downloadUrlFor(outputFile);
+}
+
+/* ============================================================
+   MASK / REPLACE / UNMASK — all instant, patch-based
+   ============================================================ */
+
+function maskText(text) {
     const selectedText = (text || "").replace(/\s+/g, " ").trim();
     if (!selectedText) {
         setStatus("Select text in the preview first.");
         return Promise.resolve();
     }
 
-    const previousFile = currentOutputFile;
+    const spansAtSelection = activeSpans.slice();
     const formData = new FormData();
     formData.append("extra", selectedText);
 
@@ -288,19 +421,23 @@ function maskText(text, options) {
                 return;
             }
 
-            if (previousFile && data.masked_count > 0) {
-                maskHistory.push({
-                    beforeFile: previousFile,
-                    afterFile: data.output_file,
-                    text: selectedText
+            setOutputFile(data.output_file);
+
+            if (data.masked_count > 0) {
+                // Tag the selected spans with the action id so a later
+                // Unmask click can restore this exact change instantly.
+                const actionId = data.patches && data.patches[0] ? data.patches[0].action_id : null;
+                spansAtSelection.forEach(function (s) {
+                    if (actionId) s.dataset.actionId = actionId;
+                    if (!s.dataset.originalText) s.dataset.originalText = s.textContent;
                 });
             }
 
-            const message = data.masked_count > 0
-                ? "Masked: " + selectedText
-                : "No matching text found: " + selectedText;
-
-            return applyPreviewFile(data.output_file, message);
+            return applyPatches(data.patches).then(function () {
+                setStatus(data.masked_count > 0
+                    ? "Masked: " + selectedText
+                    : "No matching text found: " + selectedText);
+            });
         })
         .catch(function (err) {
             console.error(err);
@@ -312,14 +449,108 @@ function maskSelected() {
     return maskText(lastSelectionText);
 }
 
+function replaceText(original, replacement) {
+    const target = (original || "").replace(/\s+/g, " ").trim();
+    const newText = (replacement || "").trim();
+
+    if (!target) {
+        setStatus("Select text in the preview first.");
+        return Promise.resolve();
+    }
+    if (!newText) {
+        setStatus("Type a replacement first.");
+        return Promise.resolve();
+    }
+
+    const spansAtSelection = activeSpans.slice();
+    hideSelectionToolbar();
+    clearSpanSelection();
+    setStatus("Replacing: " + target + " -> " + newText + " ...");
+
+    const formData = new FormData();
+    formData.append("target", target);
+    formData.append("replacement", newText);
+
+    return fetch("/replace_text", { method: "POST", body: formData })
+        .then(function (res) { return res.json(); })
+        .then(function (data) {
+            if (!data.output_file) {
+                setStatus("Replace failed.");
+                return;
+            }
+
+            setOutputFile(data.output_file);
+
+            if (data.replaced_count > 0) {
+                const actionId = data.patches && data.patches[0] ? data.patches[0].action_id : null;
+                spansAtSelection.forEach(function (s) {
+                    if (actionId) s.dataset.actionId = actionId;
+                    if (!s.dataset.originalText) s.dataset.originalText = s.textContent;
+                });
+            }
+
+            return applyPatches(data.patches).then(function () {
+                setStatus(data.replaced_count > 0
+                    ? "Replaced: " + target + " -> " + newText
+                    : "No matching text found: " + target);
+            });
+        })
+        .catch(function (err) {
+            console.error(err);
+            setStatus("Error occurred while replacing.");
+        });
+}
+
 function unmaskSelectedWord(text) {
     const selectedText = (text || "").replace(/\s+/g, " ").trim();
-    if (!selectedText) {
+    const span = activeSpans[0];
+
+    if (!selectedText && !span) {
         setStatus("Select a masked word first.");
         return Promise.resolve();
     }
 
     hideSelectionToolbar();
+
+    // Case 1: this text was masked/replaced earlier in this session via the
+    // toolbar or the manual-text box — we know its action_id, so we can
+    // restore the exact original pixels instantly.
+    if (span && span.dataset.actionId) {
+        const actionId = span.dataset.actionId;
+        const spansToRestore = activeSpans.slice();
+        clearSpanSelection();
+        setStatus("Unmasking: " + selectedText + " ...");
+
+        const formData = new FormData();
+        formData.append("action_id", actionId);
+
+        return fetch("/unmask_manual", { method: "POST", body: formData })
+            .then(function (res) { return res.json(); })
+            .then(function (data) {
+                if (!data.output_file) {
+                    setStatus("Unmask failed.");
+                    return;
+                }
+
+                setOutputFile(data.output_file);
+
+                spansToRestore.forEach(function (s) {
+                    s.textContent = s.dataset.originalText || s.textContent;
+                    delete s.dataset.actionId;
+                });
+
+                return applyPatches([data.patch]).then(function () {
+                    setStatus("Unmasked: " + (data.restored_text || selectedText));
+                });
+            })
+            .catch(function (err) {
+                console.error(err);
+                setStatus("Error occurred while unmasking.");
+            });
+    }
+
+    // Case 2: this text was masked automatically during the initial AI
+    // upload pass — restore it from the untouched original upload.
     clearSpanSelection();
     setStatus("Unmasking: " + selectedText + " ...");
 
@@ -330,13 +561,16 @@ function unmaskSelectedWord(text) {
     return fetch("/unmask_word", { method: "POST", body: formData })
         .then(function (res) { return res.json(); })
         .then(function (data) {
-            if (data.output_file) {
-                // Restored just this one AI-masked word.
-                return applyPreviewFile(data.output_file, "Unmasked: " + (data.restored_text || selectedText));
+            if (!data.output_file) {
+                setStatus("Nothing to unmask for: " + selectedText);
+                return;
             }
-            // Not an AI-masked field (likely a manual mask) — fall back
-            // to undoing the last manual mask action instead.
-            return unmaskLast();
+
+            setOutputFile(data.output_file);
+
+            return applyPatches([data.patch]).then(function () {
+                setStatus("Unmasked: " + (data.restored_text || selectedText));
+            });
         })
         .catch(function (err) {
             console.error(err);
@@ -429,7 +663,7 @@ function maskExtra() {
     });
 }
 
-/* ---- Mouse handlers driving the new manual selection engine ---- */
+/* ---- Mouse handlers driving the manual selection engine ---- */
 
 if (canvasContainer) {
     canvasContainer.addEventListener("mousedown", function (event) {
@@ -469,9 +703,11 @@ if (canvasContainer) {
 
 document.addEventListener("mousedown", function (event) {
     if (selectionToolbar && selectionToolbar.contains(event.target)) return;
+    if (replacePopup && replacePopup.contains(event.target)) return;
     if (canvasContainer && canvasContainer.contains(event.target)) return;
     clearSpanSelection();
     hideSelectionToolbar();
+    hideReplacePopup();
 });
 
 if (toolbarMaskBtn) {
@@ -480,6 +716,16 @@ if (toolbarMaskBtn) {
     });
     toolbarMaskBtn.addEventListener("click", function () {
         maskText(lastSelectionText);
+    });
+}
+
+if (toolbarReplaceBtn) {
+    toolbarReplaceBtn.addEventListener("mousedown", function (event) {
+        event.preventDefault();
+    });
+    toolbarReplaceBtn.addEventListener("click", function () {
+        if (!lastSelectionText) return;
+        showReplacePopup(lastSelectionRect);
     });
 }
 

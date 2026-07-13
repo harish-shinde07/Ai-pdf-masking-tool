@@ -792,7 +792,7 @@
                     </svg>
                     Mask PDF
                 </button>
-                <a id="downloadBtn" href="#" download="masked.pdf" class="download-btn">
+                <a id="downloadBtn" href="#" class="download-btn">
                     <svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/>
                     </svg>
@@ -807,7 +807,7 @@
         <div class="viewer-topbar">
             <div>
                 <h2 class="preview-title">PDF preview</h2>
-                <p class="hint">Select text on the page to open the Mask / Unmask toolbar.</p>
+                <p class="hint">Select text on the page to open the Mask / Unmask / Replace toolbar.</p>
             </div>
             <div class="viewer-meta">
                 <span class="viewer-dot" id="viewerDot"></span>
@@ -831,6 +831,7 @@
             <div class="selection-toolbar" id="selectionToolbar" aria-hidden="true">
                 <button type="button" id="toolbarMaskBtn">Mask</button>
                 <button type="button" id="toolbarUnmaskBtn">Unmask</button>
+                <button type="button" id="toolbarReplaceBtn">Replace</button>
             </div>
         </div>
     </section>
