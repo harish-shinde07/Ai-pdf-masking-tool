@@ -2,6 +2,7 @@ from flask import Flask, render_template, request, send_file
 import os
 import shutil
 import base64
+import json
 from datetime import datetime
 from masker import mask_partial, mask_pdf, find_mask_items, apply_mask_items
 from werkzeug.utils import secure_filename
@@ -18,9 +19,11 @@ CURRENT_MASK_ID = None
 AI_MASK_SESSIONS = {}
 
 # Per-action record of manual mask/replace operations (via /mask_extra and
-# /replace_text), keyed by action_id, so a single one can be undone later
-# using a pixel-perfect copy of the page exactly as it was beforehand.
-# Each entry: {before_file, after_file, page_num, rect, text}
+# /replace_text), keyed by action_id, so a single OCCURRENCE can be undone
+# on its own using a pixel-perfect copy of the page exactly as it was
+# beforehand. Each entry: {before_file, after_file, page_num, rects, text}
+# "rects" is a list because one occurrence (e.g. a two-word phrase) can be
+# made of several word-rects that must all be restored together.
 MANUAL_MASK_ACTIONS = {}
 
 app = Flask(__name__)
@@ -33,7 +36,7 @@ os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
+# ── Text / string helpers ───────────────────────────────────────────────────
 
 def normalize_selected_text(text):
     return re.sub(r"\s+", " ", (text or "")).strip()
@@ -59,11 +62,22 @@ def selected_text_variants(text):
     return clean_variants
 
 
-def find_selected_text_matches(page, selected_text):
+# ── Occurrence detection: groups matches so a single occurrence (which may
+# span several word-rects, e.g. a two-word name) can be treated as ONE
+# undoable unit, and so multiple identical occurrences on a page can be
+# told apart by position instead of being lumped together. ─────────────────
+
+def find_selected_text_occurrences(page, selected_text):
+    """
+    Returns a list of occurrences. Each occurrence is itself a list of
+    (rect, text) tuples covering every rect that belongs to that one
+    occurrence (a single word, or every word of a multi-word phrase).
+    """
     for variant in selected_text_variants(selected_text):
         rects = page.search_for(variant)
         if rects:
-            return [(rect, variant) for rect in rects]
+            # Each rect from search_for is already one full occurrence hit.
+            return [[(rect, variant)] for rect in rects]
 
     target_tokens = [
         clean_search_token(token)
@@ -76,82 +90,160 @@ def find_selected_text_matches(page, selected_text):
     words = page.get_text("words")
     page_tokens = [(clean_search_token(w[4]), fitz.Rect(w[:4]), w[4]) for w in words]
 
-    matches = []
+    occurrences = []
     token_count = len(target_tokens)
     for index in range(len(page_tokens) - token_count + 1):
         current_tokens = [token for token, _, _ in page_tokens[index:index + token_count]]
         if current_tokens == target_tokens:
-            matches.extend((rect, original) for _, rect, original in page_tokens[index:index + token_count])
+            occurrence = [(rect, original) for _, rect, original in page_tokens[index:index + token_count]]
+            occurrences.append(occurrence)
 
-    return matches
+    return occurrences
 
 
-def redact_selected_text(doc, selected_text):
+def occurrence_bbox(occurrence):
+    rects = [r for r, _ in occurrence]
+    x0 = min(r.x0 for r in rects)
+    y0 = min(r.y0 for r in rects)
+    x1 = max(r.x1 for r in rects)
+    y1 = max(r.y1 for r in rects)
+    return fitz.Rect(x0, y0, x1, y1)
+
+
+def _rect_overlap_area(a, b):
+    x0 = max(a.x0, b.x0)
+    y0 = max(a.y0, b.y0)
+    x1 = min(a.x1, b.x1)
+    y1 = min(a.y1, b.y1)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    return (x1 - x0) * (y1 - y0)
+
+
+def _rect_center(r):
+    return ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0)
+
+
+def _center_distance(a, b):
+    ca = _rect_center(a)
+    cb = _rect_center(b)
+    return ((ca[0] - cb[0]) ** 2 + (ca[1] - cb[1]) ** 2) ** 0.5
+
+
+def pick_closest_occurrence(occurrences, target_rect):
     """
-    Masks every occurrence of selected_text in doc.
-    Returns a list of {page_num, rect, masked} describing exactly what was
-    changed, so the caller can build a pixel patch for each occurrence and
-    later restore it individually.
+    Disambiguates between multiple identical occurrences on a page by
+    picking the one whose bounding box the user actually selected
+    (best overlap with target_rect, falling back to nearest center).
+    If no position was supplied, just returns the first occurrence found
+    (used for the "manual text box" flow, which has no selection).
     """
+    if not occurrences:
+        return None
+    if target_rect is None:
+        return occurrences[0]
+
+    best = None
+    best_overlap = 0.0
+    for occ in occurrences:
+        bbox = occurrence_bbox(occ)
+        overlap = _rect_overlap_area(bbox, target_rect)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best = occ
+
+    if best is not None:
+        return best
+
+    best = occurrences[0]
+    best_dist = _center_distance(occurrence_bbox(best), target_rect)
+    for occ in occurrences[1:]:
+        dist = _center_distance(occurrence_bbox(occ), target_rect)
+        if dist < best_dist:
+            best_dist = dist
+            best = occ
+    return best
+
+
+def redact_occurrence(page, page_num, occurrence):
+    """
+    Masks every rect belonging to ONE occurrence only. Returns a list of
+    {page_num, rect, masked} — one entry per rect — so the caller can bundle
+    them all under a single undoable action.
+    """
+    replacements = []
+    for rect, original_text in occurrence:
+        padded = fitz.Rect(rect.x0 - 1, rect.y0 - 1, rect.x1 + 1, rect.y1 + 1)
+        page.add_redact_annot(padded, fill=(1, 1, 1))
+        replacements.append((rect, mask_partial(original_text)))
+    page.apply_redactions()
+
     results = []
-    for page_num, page in enumerate(doc):
-        matches = find_selected_text_matches(page, selected_text)
-        if not matches:
-            continue
-        replacements = []
-        for rect, original_text in matches:
-            padded = fitz.Rect(rect.x0 - 1, rect.y0 - 1, rect.x1 + 1, rect.y1 + 1)
-            page.add_redact_annot(padded, fill=(1, 1, 1))
-            replacements.append((rect, mask_partial(original_text)))
-        page.apply_redactions()
-        for rect, masked_text in replacements:
-            page.insert_text(
-                (rect.x0, rect.y0 + rect.height * 0.75),
-                masked_text,
-                fontsize=max(6, rect.height * 0.7),
-                fontname="helv",
-                color=(0, 0, 0),
-            )
-            results.append({
-                "page_num": page_num,
-                "rect": (rect.x0, rect.y0, rect.x1, rect.y1),
-                "masked": masked_text,
-            })
+    for rect, masked_text in replacements:
+        page.insert_text(
+            (rect.x0, rect.y0 + rect.height * 0.75),
+            masked_text,
+            fontsize=max(6, rect.height * 0.7),
+            fontname="helv",
+            color=(0, 0, 0),
+        )
+        results.append({
+            "page_num": page_num,
+            "rect": (rect.x0, rect.y0, rect.x1, rect.y1),
+            "masked": masked_text,
+        })
     return results
 
 
-def replace_selected_text(doc, selected_text, replacement_text):
+def replace_occurrence(page, page_num, occurrence, replacement_text):
     """
-    Same redaction technique as masking (add_redact_annot + apply_redactions
-    to truly remove the original content), but inserts the user's own
-    replacement text instead of a masked/asterisked version.
-    Returns a list of {page_num, rect, masked} like redact_selected_text.
+    Replaces ONE occurrence with custom text. The replacement is inserted
+    once across the occurrence's combined (union) rect, so a multi-word
+    phrase doesn't get the replacement stamped once per word.
     """
-    results = []
-    for page_num, page in enumerate(doc):
-        matches = find_selected_text_matches(page, selected_text)
-        if not matches:
-            continue
-        replacements = []
-        for rect, _original_text in matches:
-            padded = fitz.Rect(rect.x0 - 1, rect.y0 - 1, rect.x1 + 1, rect.y1 + 1)
-            page.add_redact_annot(padded, fill=(1, 1, 1))
-            replacements.append(rect)
-        page.apply_redactions()
-        for rect in replacements:
-            page.insert_text(
-                (rect.x0, rect.y0 + rect.height * 0.75),
-                replacement_text,
-                fontsize=max(6, rect.height * 0.7),
-                fontname="helv",
-                color=(0, 0, 0),
-            )
-            results.append({
-                "page_num": page_num,
-                "rect": (rect.x0, rect.y0, rect.x1, rect.y1),
-                "masked": replacement_text,
-            })
-    return results
+    bbox = occurrence_bbox(occurrence)
+    for rect, _original_text in occurrence:
+        padded = fitz.Rect(rect.x0 - 1, rect.y0 - 1, rect.x1 + 1, rect.y1 + 1)
+        page.add_redact_annot(padded, fill=(1, 1, 1))
+    page.apply_redactions()
+
+    page.insert_text(
+        (bbox.x0, bbox.y0 + bbox.height * 0.75),
+        replacement_text,
+        fontsize=max(6, bbox.height * 0.7),
+        fontname="helv",
+        color=(0, 0, 0),
+    )
+    return [{
+        "page_num": page_num,
+        "rect": (bbox.x0, bbox.y0, bbox.x1, bbox.y1),
+        "masked": replacement_text,
+    }]
+
+
+def parse_position(form):
+    """Reads optional page_num / rect (JSON [x0,y0,x1,y1]) fields sent by
+    the frontend describing exactly what the user selected."""
+    page_num_raw = form.get("page_num")
+    rect_raw = form.get("rect")
+
+    target_page_num = None
+    target_rect = None
+
+    if page_num_raw not in (None, ""):
+        try:
+            target_page_num = int(page_num_raw)
+        except ValueError:
+            target_page_num = None
+
+    if rect_raw:
+        try:
+            coords = json.loads(rect_raw)
+            target_rect = fitz.Rect(*coords)
+        except Exception:
+            target_rect = None
+
+    return target_page_num, target_rect
 
 
 def output_file_is_allowed(file_path):
@@ -299,10 +391,17 @@ def mask_by_position():
 @app.route("/mask_extra", methods=["POST"])
 def mask_extra():
     """
-    Masks the given text and, instead of forcing the frontend to reload the
-    whole PDF, returns a small base64 PNG "patch" per occurrence that the
-    frontend can paint directly onto the existing canvas for an instant,
-    seamless update.
+    Masks the given text. If page_num/rect are supplied (the user selected
+    a specific occurrence in the preview), ONLY that occurrence is masked —
+    other identical words elsewhere in the document are left untouched.
+    If no position is supplied (text typed into the manual sidebar box),
+    every occurrence in the document is masked, but each one is still
+    recorded as its own independent action so any single one can later be
+    undone without affecting the others.
+
+    Returns small base64 PNG "patches" (one per changed rect) so the
+    frontend can paint the change directly onto the existing canvas
+    instead of reloading the whole PDF.
     """
     global CURRENT_FILE
 
@@ -313,45 +412,69 @@ def mask_extra():
     if not extra:
         return {"error": "No text provided"}, 400
 
-    before_file = CURRENT_FILE
+    target_page_num, target_rect = parse_position(request.form)
 
+    before_file = CURRENT_FILE
     doc = fitz.open(CURRENT_FILE)
-    results = redact_selected_text(doc, extra)
+
+    occurrence_jobs = []  # list of (page_num, occurrence)
+    if target_page_num is not None and 0 <= target_page_num < len(doc):
+        page = doc[target_page_num]
+        occurrences = find_selected_text_occurrences(page, extra)
+        occurrence = pick_closest_occurrence(occurrences, target_rect)
+        if occurrence:
+            occurrence_jobs.append((target_page_num, occurrence))
+    else:
+        for page_num in range(len(doc)):
+            page = doc[page_num]
+            for occurrence in find_selected_text_occurrences(page, extra):
+                occurrence_jobs.append((page_num, occurrence))
+
+    all_results = []
+    for page_num, occurrence in occurrence_jobs:
+        page = doc[page_num]
+        all_results.append(redact_occurrence(page, page_num, occurrence))
 
     new_file = CURRENT_FILE.replace(".pdf", "_updated.pdf")
     doc.save(new_file, garbage=4, deflate=True)
 
     patches = []
-    for r in results:
-        page = doc[r["page_num"]]
-        b64, padded = render_patch(page, fitz.Rect(r["rect"]))
+    total_masked = 0
+    for results in all_results:
+        if not results:
+            continue
         action_id = str(uuid.uuid4())
         MANUAL_MASK_ACTIONS[action_id] = {
             "before_file": before_file,
             "after_file": new_file,
-            "page_num": r["page_num"],
-            "rect": (padded.x0, padded.y0, padded.x1, padded.y1),
+            "page_num": results[0]["page_num"],
+            "rects": [r["rect"] for r in results],
             "text": extra,
         }
-        patches.append({
-            "page_num": r["page_num"],
-            "rect": [padded.x0, padded.y0, padded.x1, padded.y1],
-            "image": "data:image/png;base64," + b64,
-            "action_id": action_id,
-        })
+        for r in results:
+            page = doc[r["page_num"]]
+            b64, padded = render_patch(page, fitz.Rect(r["rect"]))
+            patches.append({
+                "page_num": r["page_num"],
+                "rect": [padded.x0, padded.y0, padded.x1, padded.y1],
+                "image": "data:image/png;base64," + b64,
+                "action_id": action_id,
+            })
+        total_masked += len(results)
 
     doc.close()
     CURRENT_FILE = new_file
-    return {"output_file": CURRENT_FILE, "masked_count": len(results), "patches": patches}
+    return {"output_file": CURRENT_FILE, "masked_count": total_masked, "patches": patches}
 
 
 @app.route("/replace_text", methods=["POST"])
 def replace_text():
     """
-    Replaces the exact selected text with custom user-provided text
-    (e.g. swap a real name for "Client A"), using the same true-redaction
-    technique as masking so the original content is fully removed. Returns
-    PNG patches for instant on-canvas updates, same as /mask_extra.
+    Replaces the exact selected OCCURRENCE with custom user-provided text
+    (e.g. swap a real name for "Client A"). Uses the same true-redaction
+    technique as masking so the original content is fully removed. Only
+    the occurrence at page_num/rect is touched — other identical text
+    elsewhere in the document is left alone.
     """
     global CURRENT_FILE
 
@@ -365,46 +488,70 @@ def replace_text():
     if not replacement:
         return {"error": "No replacement text provided"}, 400
 
-    before_file = CURRENT_FILE
+    target_page_num, target_rect = parse_position(request.form)
 
+    before_file = CURRENT_FILE
     doc = fitz.open(CURRENT_FILE)
-    results = replace_selected_text(doc, target, replacement)
+
+    occurrence_jobs = []
+    if target_page_num is not None and 0 <= target_page_num < len(doc):
+        page = doc[target_page_num]
+        occurrences = find_selected_text_occurrences(page, target)
+        occurrence = pick_closest_occurrence(occurrences, target_rect)
+        if occurrence:
+            occurrence_jobs.append((target_page_num, occurrence))
+    else:
+        for page_num in range(len(doc)):
+            page = doc[page_num]
+            for occurrence in find_selected_text_occurrences(page, target):
+                occurrence_jobs.append((page_num, occurrence))
+
+    all_results = []
+    for page_num, occurrence in occurrence_jobs:
+        page = doc[page_num]
+        all_results.append(replace_occurrence(page, page_num, occurrence, replacement))
 
     new_file = CURRENT_FILE.replace(".pdf", "_replaced.pdf")
     doc.save(new_file, garbage=4, deflate=True)
 
     patches = []
-    for r in results:
-        page = doc[r["page_num"]]
-        b64, padded = render_patch(page, fitz.Rect(r["rect"]))
+    total_replaced = 0
+    for results in all_results:
+        if not results:
+            continue
         action_id = str(uuid.uuid4())
         MANUAL_MASK_ACTIONS[action_id] = {
             "before_file": before_file,
             "after_file": new_file,
-            "page_num": r["page_num"],
-            "rect": (padded.x0, padded.y0, padded.x1, padded.y1),
+            "page_num": results[0]["page_num"],
+            "rects": [r["rect"] for r in results],
             "text": target,
         }
-        patches.append({
-            "page_num": r["page_num"],
-            "rect": [padded.x0, padded.y0, padded.x1, padded.y1],
-            "image": "data:image/png;base64," + b64,
-            "action_id": action_id,
-        })
+        for r in results:
+            page = doc[r["page_num"]]
+            b64, padded = render_patch(page, fitz.Rect(r["rect"]))
+            patches.append({
+                "page_num": r["page_num"],
+                "rect": [padded.x0, padded.y0, padded.x1, padded.y1],
+                "image": "data:image/png;base64," + b64,
+                "action_id": action_id,
+            })
+        total_replaced += len(results)
 
     doc.close()
     CURRENT_FILE = new_file
-    return {"output_file": CURRENT_FILE, "replaced_count": len(results), "patches": patches}
+    return {"output_file": CURRENT_FILE, "replaced_count": total_replaced, "patches": patches}
 
 
 @app.route("/unmask_manual", methods=["POST"])
 def unmask_manual():
     """
-    Restores a single mask/replace action performed via /mask_extra or
-    /replace_text. The restored pixels are cropped straight from the file
-    exactly as it existed right before that action (before_file), so the
-    original font, size, weight, color and spacing come back unchanged —
-    nothing is redrawn or synthesized.
+    Restores a single mask/replace OCCURRENCE performed via /mask_extra or
+    /replace_text (identified by action_id — never by matching text, so
+    identical words elsewhere are never touched). The restored pixels are
+    cropped straight from the file exactly as it existed right before that
+    action, so the original font, size, weight, color and spacing come
+    back unchanged.
     """
     global CURRENT_FILE
 
@@ -421,7 +568,15 @@ def unmask_manual():
 
     doc = fitz.open(CURRENT_FILE)
     dest_page = doc[action["page_num"]]
-    pix, padded = paste_patch_from_page(dest_page, src_page, fitz.Rect(action["rect"]))
+
+    patches = []
+    for rect in action["rects"]:
+        pix, padded = paste_patch_from_page(dest_page, src_page, fitz.Rect(rect))
+        patches.append({
+            "page_num": action["page_num"],
+            "rect": [padded.x0, padded.y0, padded.x1, padded.y1],
+            "image": "data:image/png;base64," + base64.b64encode(pix.tobytes("png")).decode("ascii"),
+        })
 
     new_file = CURRENT_FILE.replace(".pdf", "_unmaskmanual.pdf")
     doc.save(new_file, garbage=4, deflate=True)
@@ -433,22 +588,22 @@ def unmask_manual():
         "output_file": new_file,
         "restored": True,
         "restored_text": action["text"],
-        "patch": {
-            "page_num": action["page_num"],
-            "rect": [padded.x0, padded.y0, padded.x1, padded.y1],
-            "image": "data:image/png;base64," + base64.b64encode(pix.tobytes("png")).decode("ascii"),
-        },
+        "patches": patches,
     }
 
 
 @app.route("/unmask_word", methods=["POST"])
 def unmask_word():
     """
-    Restores exactly ONE AI-masked field — the one whose masked label
-    matches the text the user clicked/selected — without touching any
-    other masked field. The restored pixels are cropped straight from the
-    untouched original upload, so font/size/weight/color come back exactly
-    as they originally were.
+    Restores exactly ONE AI-masked field. When several entries share the
+    same masked label (e.g. the same phone number redacted twice), the
+    page_num/rect supplied by the frontend is used to pick the specific
+    occurrence closest to what the user actually clicked, instead of
+    always restoring the first match.
+
+    The restored pixels are cropped straight from the untouched original
+    upload, so font/size/weight/color come back exactly as they originally
+    were.
     """
     global CURRENT_FILE
 
@@ -459,21 +614,39 @@ def unmask_word():
         return {"error": "No text provided"}, 400
     if not mask_id or mask_id not in AI_MASK_SESSIONS:
         return {"output_file": None, "restored": False}
-
     if not CURRENT_FILE or not os.path.exists(CURRENT_FILE):
         return {"error": "No file loaded"}, 400
+
+    target_page_num, target_rect = parse_position(request.form)
 
     session = AI_MASK_SESSIONS[mask_id]
     entries = session["entries"]
 
-    match_index = None
-    for i, entry in enumerate(entries):
-        if normalize_selected_text(entry["masked"]) == clicked_text:
-            match_index = i
-            break
-
-    if match_index is None:
+    candidate_indexes = [
+        i for i, e in enumerate(entries)
+        if normalize_selected_text(e["masked"]) == clicked_text
+    ]
+    if not candidate_indexes:
         return {"output_file": None, "restored": False}
+
+    match_index = candidate_indexes[0]
+
+    if target_rect is not None:
+        best_dist = None
+        for i in candidate_indexes:
+            entry = entries[i]
+            if target_page_num is not None and entry["page_num"] != target_page_num:
+                continue
+            entry_rect = fitz.Rect(entry["rect"])
+            dist = _center_distance(entry_rect, target_rect)
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                match_index = i
+    elif target_page_num is not None:
+        for i in candidate_indexes:
+            if entries[i]["page_num"] == target_page_num:
+                match_index = i
+                break
 
     entry = entries.pop(match_index)
 

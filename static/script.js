@@ -238,6 +238,81 @@ function updateToolbarFromSpanSelection() {
 }
 
 /* ============================================================
+   PDF-SPACE POSITION TRACKING
+   Every span records its own exact position in PDF page space
+   (points, top-left origin, same coordinate system PyMuPDF uses
+   for page.rect / search_for results). This is what lets the
+   backend tell apart multiple identical occurrences of the same
+   word and act on the exact one the user selected.
+   ============================================================ */
+
+function getSelectionPdfContext() {
+    if (!activeSpans.length) return null;
+
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    let pageNum = null;
+
+    activeSpans.forEach(function (s) {
+        const p = parseInt(s.dataset.pageNum, 10);
+        if (!isNaN(p)) pageNum = p;
+
+        const sx0 = parseFloat(s.dataset.pdfX0);
+        const sy0 = parseFloat(s.dataset.pdfY0);
+        const sx1 = parseFloat(s.dataset.pdfX1);
+        const sy1 = parseFloat(s.dataset.pdfY1);
+
+        if (!isNaN(sx0) && sx0 < x0) x0 = sx0;
+        if (!isNaN(sy0) && sy0 < y0) y0 = sy0;
+        if (!isNaN(sx1) && sx1 > x1) x1 = sx1;
+        if (!isNaN(sy1) && sy1 > y1) y1 = sy1;
+    });
+
+    if (pageNum === null || x0 === Infinity) return null;
+    return { page_num: pageNum, rect: [x0, y0, x1, y1] };
+}
+
+/* Finds every rendered span whose PDF-space position overlaps a patch the
+   backend just changed, and tags it with that patch's action_id so a later
+   Unmask click can restore precisely that occurrence — not just any span
+   with matching text. */
+function tagSpansForPatches(patches) {
+    if (!patches || !patches.length) return;
+    const allSpans = getAllSpans();
+
+    patches.forEach(function (patch) {
+        const px0 = patch.rect[0], py0 = patch.rect[1], px1 = patch.rect[2], py1 = patch.rect[3];
+
+        allSpans.forEach(function (s) {
+            const sp = parseInt(s.dataset.pageNum, 10);
+            if (sp !== patch.page_num) return;
+
+            const sx0 = parseFloat(s.dataset.pdfX0);
+            const sy0 = parseFloat(s.dataset.pdfY0);
+            const sx1 = parseFloat(s.dataset.pdfX1);
+            const sy1 = parseFloat(s.dataset.pdfY1);
+
+            const overlaps = !(px1 <= sx0 || px0 >= sx1 || py1 <= sy0 || py0 >= sy1);
+            if (overlaps) {
+                if (!s.dataset.originalText) s.dataset.originalText = s.textContent;
+                s.dataset.actionId = patch.action_id;
+            }
+        });
+    });
+}
+
+/* Restores span text + clears the action tag for exactly the spans that
+   belong to a given action_id (i.e. exactly the occurrence being undone). */
+function untagSpansByActionId(actionId) {
+    const allSpans = getAllSpans();
+    allSpans.forEach(function (s) {
+        if (s.dataset.actionId === actionId) {
+            s.textContent = s.dataset.originalText || s.textContent;
+            delete s.dataset.actionId;
+        }
+    });
+}
+
+/* ============================================================
    PDF LOADING / RENDERING (full render — only used on first
    upload and on the "undo last" fallback path)
    ============================================================ */
@@ -260,6 +335,7 @@ function renderAllPages(pdf) {
     for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
         renderJobs.push(pdf.getPage(pageNum).then(function (page) {
             const viewport = page.getViewport({ scale: currentScale });
+            const pageIndex = pageNum - 1; // 0-indexed, matches backend page_num
 
             const wrapper = document.createElement("div");
             wrapper.className = "pdf-page";
@@ -318,6 +394,15 @@ function renderAllPages(pdf) {
                         "color:transparent;" +
                         "cursor:text;" +
                         "pointer-events:auto;";
+
+                    // Exact PDF-space (unscaled, points, top-left origin)
+                    // position — this is what makes per-occurrence mask and
+                    // unmask possible instead of matching by text alone.
+                    span.dataset.pageNum = String(pageIndex);
+                    span.dataset.pdfX0 = String(point[0] / currentScale);
+                    span.dataset.pdfY0 = String((point[1] - fontSize) / currentScale);
+                    span.dataset.pdfX1 = String((point[0] + width) / currentScale);
+                    span.dataset.pdfY1 = String(point[1] / currentScale);
 
                     textLayerDiv.appendChild(span);
 
@@ -395,19 +480,28 @@ function setOutputFile(outputFile) {
 }
 
 /* ============================================================
-   MASK / REPLACE / UNMASK — all instant, patch-based
+   MASK / REPLACE / UNMASK — all instant, patch-based, and
+   scoped to the exact occurrence the user selected.
    ============================================================ */
 
-function maskText(text) {
+function maskText(text, context) {
     const selectedText = (text || "").replace(/\s+/g, " ").trim();
     if (!selectedText) {
         setStatus("Select text in the preview first.");
         return Promise.resolve();
     }
 
-    const spansAtSelection = activeSpans.slice();
+    // Capture the selected occurrence's exact page/position BEFORE we clear
+    // the selection below. Passing `null` explicitly (e.g. from the manual
+    // sidebar text box) skips position targeting and masks every match.
+    const ctx = context !== undefined ? context : getSelectionPdfContext();
+
     const formData = new FormData();
     formData.append("extra", selectedText);
+    if (ctx) {
+        formData.append("page_num", String(ctx.page_num));
+        formData.append("rect", JSON.stringify(ctx.rect));
+    }
 
     hideSelectionToolbar();
     clearSpanSelection();
@@ -422,16 +516,7 @@ function maskText(text) {
             }
 
             setOutputFile(data.output_file);
-
-            if (data.masked_count > 0) {
-                // Tag the selected spans with the action id so a later
-                // Unmask click can restore this exact change instantly.
-                const actionId = data.patches && data.patches[0] ? data.patches[0].action_id : null;
-                spansAtSelection.forEach(function (s) {
-                    if (actionId) s.dataset.actionId = actionId;
-                    if (!s.dataset.originalText) s.dataset.originalText = s.textContent;
-                });
-            }
+            tagSpansForPatches(data.patches);
 
             return applyPatches(data.patches).then(function () {
                 setStatus(data.masked_count > 0
@@ -449,7 +534,7 @@ function maskSelected() {
     return maskText(lastSelectionText);
 }
 
-function replaceText(original, replacement) {
+function replaceText(original, replacement, context) {
     const target = (original || "").replace(/\s+/g, " ").trim();
     const newText = (replacement || "").trim();
 
@@ -462,7 +547,8 @@ function replaceText(original, replacement) {
         return Promise.resolve();
     }
 
-    const spansAtSelection = activeSpans.slice();
+    const ctx = context !== undefined ? context : getSelectionPdfContext();
+
     hideSelectionToolbar();
     clearSpanSelection();
     setStatus("Replacing: " + target + " -> " + newText + " ...");
@@ -470,6 +556,10 @@ function replaceText(original, replacement) {
     const formData = new FormData();
     formData.append("target", target);
     formData.append("replacement", newText);
+    if (ctx) {
+        formData.append("page_num", String(ctx.page_num));
+        formData.append("rect", JSON.stringify(ctx.rect));
+    }
 
     return fetch("/replace_text", { method: "POST", body: formData })
         .then(function (res) { return res.json(); })
@@ -480,14 +570,7 @@ function replaceText(original, replacement) {
             }
 
             setOutputFile(data.output_file);
-
-            if (data.replaced_count > 0) {
-                const actionId = data.patches && data.patches[0] ? data.patches[0].action_id : null;
-                spansAtSelection.forEach(function (s) {
-                    if (actionId) s.dataset.actionId = actionId;
-                    if (!s.dataset.originalText) s.dataset.originalText = s.textContent;
-                });
-            }
+            tagSpansForPatches(data.patches);
 
             return applyPatches(data.patches).then(function () {
                 setStatus(data.replaced_count > 0
@@ -510,14 +593,18 @@ function unmaskSelectedWord(text) {
         return Promise.resolve();
     }
 
+    // Capture position before clearing, in case we need to disambiguate an
+    // AI-masked field below.
+    const context = getSelectionPdfContext();
+
     hideSelectionToolbar();
 
-    // Case 1: this text was masked/replaced earlier in this session via the
-    // toolbar or the manual-text box — we know its action_id, so we can
-    // restore the exact original pixels instantly.
+    // Case 1: this exact occurrence was masked/replaced earlier in this
+    // session (toolbar or manual text box) — we know its action_id, so we
+    // restore precisely that occurrence, not any other span with the same
+    // text.
     if (span && span.dataset.actionId) {
         const actionId = span.dataset.actionId;
-        const spansToRestore = activeSpans.slice();
         clearSpanSelection();
         setStatus("Unmasking: " + selectedText + " ...");
 
@@ -533,13 +620,9 @@ function unmaskSelectedWord(text) {
                 }
 
                 setOutputFile(data.output_file);
+                untagSpansByActionId(actionId);
 
-                spansToRestore.forEach(function (s) {
-                    s.textContent = s.dataset.originalText || s.textContent;
-                    delete s.dataset.actionId;
-                });
-
-                return applyPatches([data.patch]).then(function () {
+                return applyPatches(data.patches).then(function () {
                     setStatus("Unmasked: " + (data.restored_text || selectedText));
                 });
             })
@@ -550,13 +633,19 @@ function unmaskSelectedWord(text) {
     }
 
     // Case 2: this text was masked automatically during the initial AI
-    // upload pass — restore it from the untouched original upload.
+    // upload pass. Send along the exact page/position so the backend can
+    // pick the correct occurrence among any duplicates instead of always
+    // restoring the first match.
     clearSpanSelection();
     setStatus("Unmasking: " + selectedText + " ...");
 
     const formData = new FormData();
     formData.append("text", selectedText);
     if (currentMaskId) formData.append("mask_id", currentMaskId);
+    if (context) {
+        formData.append("page_num", String(context.page_num));
+        formData.append("rect", JSON.stringify(context.rect));
+    }
 
     return fetch("/unmask_word", { method: "POST", body: formData })
         .then(function (res) { return res.json(); })
@@ -658,7 +747,10 @@ function maskExtra() {
         return;
     }
 
-    maskText(text).then(function () {
+    // Explicitly pass null: this box has no canvas selection behind it, so
+    // every occurrence in the document should be masked (each still gets
+    // its own independent undo action on the backend).
+    maskText(text, null).then(function () {
         textInput.value = "";
     });
 }
